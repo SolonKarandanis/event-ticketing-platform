@@ -31,6 +31,18 @@ The design is a cut-down port of the EPPS outbox engine (reference: `0007-epps-o
 - **The poller runs on `@Scheduled`, not Quartz.** Quartz is clustered in staging and runs a job on one node only. The outbox wants both nodes polling, and `SKIP LOCKED` already keeps them apart.
 - **A message is `DONE` only after a RabbitMQ publisher confirm.** `convertAndSend` alone is fire-and-forget. Marking `DONE` without a confirm would also release the next message of the same ticket too early.
 
+- **Short leases and graceful shutdown.** A lease lasts 30–60 s, not EPPS's 300 s: a publish takes milliseconds, and because of the ordering gate a held lease also holds back that ticket's later events. On shutdown (SIGTERM, VM reboot, pod eviction) the poller stops claiming, finishes its in-flight message and releases its leases instead of leaving them to expire.
+
+## When to revisit
+
+The decision to leave out lanes, the wake semaphore and cluster slots assumes one fast receiver (RabbitMQ) and a small, fixed number of pollers. Revisit it when either changes:
+
+- **The number of pollers follows HTTP scaling** (for example ticket-service on Kubernetes behind an autoscaler). First, move the poller into its own Deployment with a fixed replica count and disable it in the API pods, so dispatch concurrency no longer depends on traffic.
+- **A slow or rate-limited receiver is added** (webhooks, an email provider, a search index). A dedicated dispatcher Deployment comes first. Database-backed cluster slots are added only if one Deployment's replica count can't express the limit, for example several handlers needing different caps.
+- **Idle polling load or latency matters with many pods.** Add a wake-after-commit hook (Spring `TransactionSynchronization.afterCommit`) and poll less often.
+
+None of these needs a change to `outbox_message`.
+
 ## Considered options
 
 - **Keep publishing after commit (status quo).** Loses events on a broker outage. Rejected.
