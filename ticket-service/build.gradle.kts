@@ -73,6 +73,7 @@ dependencies {
     testImplementation("org.springframework.boot:spring-boot-testcontainers")
     testImplementation("org.testcontainers:testcontainers-junit-jupiter")
     testImplementation("org.testcontainers:testcontainers-postgresql")
+    testImplementation("org.testcontainers:testcontainers-rabbitmq")
     testCompileOnly("org.projectlombok:lombok")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     testAnnotationProcessor("org.projectlombok:lombok")
@@ -92,6 +93,10 @@ tasks.register<JavaExec>("migrate") {
 
 tasks.named<Test>("test") {
     useJUnitPlatform()
+    // Spring caches test contexts and keeps them running between test classes; a live outbox
+    // poller in one of them would claim rows the outbox tests are asserting on. Those tests
+    // drive OutboxDispatcher directly instead.
+    systemProperty("app.outbox.dispatcher.enabled", "false")
 }
 
 spotless {

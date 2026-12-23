@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog
+        xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+        http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+
+    <!-- Transactional outbox, see docs/adr/0001-transactional-outbox-for-ticket-events.md.
+         Every time column is compared against the database clock (now()), never a node's. -->
+    <changeSet id="012-create-outbox-message" author="event-ticket-platform">
+        <createTable tableName="outbox_message">
+            <column name="id" type="BIGINT" autoIncrement="true">
+                <constraints primaryKey="true" primaryKeyName="pk_outbox_message"/>
+            </column>
+            <!-- Where the message goes, e.g. rabbitmq.ticket-events. -->
+            <column name="handler" type="VARCHAR(100)">
+                <constraints nullable="false"/>
+            </column>
+            <!-- What it is, e.g. ticket.purchased; the RabbitMQ routing key. -->
+            <column name="message_type" type="VARCHAR(100)">
+                <constraints nullable="false"/>
+            </column>
+            <column name="status" type="VARCHAR(16)">
+                <constraints nullable="false"/>
+            </column>
+            <!-- JSON as TEXT: opaque to the database, only the handler reads it. -->
+            <column name="payload" type="TEXT">
+                <constraints nullable="false"/>
+            </column>
+            <!-- Business key for operators, e.g. the ticket id. No effect on delivery. -->
+            <column name="correlation" type="VARCHAR(200)"/>
+            <!-- Messages with the same key are delivered one at a time, in id order. -->
+            <column name="ordering_key" type="VARCHAR(200)"/>
+            <column name="attempts" type="INT" defaultValueNumeric="0">
+                <constraints nullable="false"/>
+            </column>
+            <column name="next_attempt_at" type="TIMESTAMP WITH TIME ZONE">
+                <constraints nullable="false"/>
+            </column>
+            <column name="lease_owner" type="VARCHAR(200)"/>
+            <column name="lease_until" type="TIMESTAMP WITH TIME ZONE"/>
+            <column name="last_error" type="TEXT"/>
+            <column name="created_at" type="TIMESTAMP WITH TIME ZONE">
+                <constraints nullable="false"/>
+            </column>
+            <column name="updated_at" type="TIMESTAMP WITH TIME ZONE"/>
+            <column name="done_at" type="TIMESTAMP WITH TIME ZONE"/>
+        </createTable>
+
+        <sql>
+            ALTER TABLE outbox_message ADD CONSTRAINT ck_outbox_message_status
+                CHECK (status IN ('PENDING', 'PROCESSING', 'DONE', 'DEAD'));
+
+            -- Claim: due PENDING rows, oldest first.
+            CREATE INDEX ix_outbox_message_due
+                ON outbox_message (next_attempt_at, id) WHERE status = 'PENDING';
+
+            -- Expired leases of crashed or stopped pollers.
+            CREATE INDEX ix_outbox_message_lease
+                ON outbox_message (lease_until) WHERE status = 'PROCESSING';
+
+            -- Ordering gate: an earlier unfinished row of the same key.
+            CREATE INDEX ix_outbox_message_ordering
+                ON outbox_message (ordering_key, id)
+                WHERE ordering_key IS NOT NULL AND status IN ('PENDING', 'PROCESSING', 'DEAD');
+
+            -- Purge and operator queries.
+            CREATE INDEX ix_outbox_message_status_created
+                ON outbox_message (status, created_at);
+            CREATE INDEX ix_outbox_message_correlation
+                ON outbox_message (correlation);
+        </sql>
+    </changeSet>
+
+</databaseChangeLog>
