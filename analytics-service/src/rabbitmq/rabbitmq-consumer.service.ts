@@ -1,30 +1,61 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
 import * as amqp from 'amqp-connection-manager';
 import { ConfirmChannel, ConsumeMessage } from 'amqplib';
-import { TicketSalesService } from '../ticket-sales/ticket-sales.service';
-import { TicketPurchasedEvent } from '../ticket-sales/ticket-purchased.event';
-import { TicketCancelledEvent } from '../ticket-sales/ticket-cancelled.event';
+import { TicketEventMessageHandler } from './ticket-event-message-handler';
 
 const EVENTS_EXCHANGE = 'ticket-platform.events';
 const QUEUE_NAME = 'analytics-service.ticket-events';
+const DEAD_LETTER_QUEUE = 'analytics-service.ticket-events.dlq';
 
+/**
+ * Consumes ticket events one at a time, in the order ticket-service's outbox published them
+ * (docs/adr/0001-transactional-outbox-for-ticket-events.md):
+ *
+ * - prefetch 1: the broker sends the next message only once this one is settled, so a
+ *   ticket's cancel is never recorded while its purchase is still being written.
+ * - A failing message is retried in place (TicketEventMessageHandler), never requeued, so
+ *   nothing overtakes it. A message no retry can fix is nacked, and the queue dead-letters it
+ *   to DEAD_LETTER_QUEUE through the default exchange.
+ *
+ * The queue's dead-letter arguments are part of its declaration: a broker holding the queue
+ * from before they existed refuses this declaration (PRECONDITION_FAILED) until the old queue
+ * is deleted.
+ */
 @Injectable()
-export class RabbitMqConsumerService implements OnModuleInit {
+export class RabbitMqConsumerService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(RabbitMqConsumerService.name);
+  private connection?: amqp.AmqpConnectionManager;
+  private channelWrapper?: amqp.ChannelWrapper;
+  private stopping = false;
 
-  constructor(private readonly ticketSalesService: TicketSalesService) {}
+  constructor(private readonly handler: TicketEventMessageHandler) {}
 
   onModuleInit() {
-    const connection = amqp.connect([
+    this.connection = amqp.connect([
       process.env.RABBITMQ_URL ?? 'amqp://admin:admin@localhost:5672',
     ]);
 
-    connection.createChannel({
+    this.channelWrapper = this.connection.createChannel({
       setup: async (channel: ConfirmChannel) => {
+        // A retry loop must stop once its channel is gone: the message is redelivered to the
+        // next channel, and two loops on one message would record it twice.
+        let open = true;
+        channel.once('close', () => (open = false));
+
         await channel.assertExchange(EVENTS_EXCHANGE, 'topic', {
           durable: true,
         });
-        await channel.assertQueue(QUEUE_NAME, { durable: true });
+        await channel.assertQueue(DEAD_LETTER_QUEUE, { durable: true });
+        await channel.assertQueue(QUEUE_NAME, {
+          durable: true,
+          deadLetterExchange: '',
+          deadLetterRoutingKey: DEAD_LETTER_QUEUE,
+        });
         await channel.bindQueue(
           QUEUE_NAME,
           EVENTS_EXCHANGE,
@@ -35,45 +66,28 @@ export class RabbitMqConsumerService implements OnModuleInit {
           EVENTS_EXCHANGE,
           'ticket.cancelled',
         );
+        await channel.prefetch(1);
 
-        await channel.consume(
-          QUEUE_NAME,
-          (message: ConsumeMessage | null) =>
-            void this.handleMessage(channel, message),
-        );
+        await channel.consume(QUEUE_NAME, (message: ConsumeMessage | null) => {
+          this.handler
+            .handle(channel, message, () => open && !this.stopping)
+            .catch((error: unknown) =>
+              // Only reachable if settling the message itself failed (channel gone): the
+              // broker redelivers it.
+              this.logger.error('Failed to settle ticket event', error),
+            );
+        });
       },
     });
   }
 
-  private async handleMessage(
-    channel: ConfirmChannel,
-    message: ConsumeMessage | null,
-  ) {
-    if (!message) {
-      return;
-    }
+  /** Resolves once the queues are declared and consuming has started. */
+  async ready(): Promise<void> {
+    await this.channelWrapper?.waitForConnect();
+  }
 
-    // Both bindings land in the same queue, so the exchange's own routing key (not a
-    // discriminator field duplicated into the payload) is what tells the two apart --
-    // exactly what a topic exchange's routing key is for.
-    const routingKey = message.fields.routingKey;
-
-    try {
-      if (routingKey === 'ticket.cancelled') {
-        const event = JSON.parse(
-          message.content.toString(),
-        ) as TicketCancelledEvent;
-        await this.ticketSalesService.recordCancellation(event);
-      } else {
-        const event = JSON.parse(
-          message.content.toString(),
-        ) as TicketPurchasedEvent;
-        await this.ticketSalesService.recordSale(event);
-      }
-      channel.ack(message);
-    } catch (error) {
-      this.logger.error(`Failed to process ${routingKey} message`, error);
-      channel.nack(message, false, false);
-    }
+  async onModuleDestroy() {
+    this.stopping = true;
+    await this.connection?.close();
   }
 }

@@ -57,6 +57,15 @@ $ npm run test:e2e
 $ npm run test:cov
 ```
 
+## RabbitMQ queues
+
+On startup the service declares, on the `ticket-platform.events` exchange:
+
+- `analytics-service.ticket-events`: ticket events, consumed one at a time (prefetch 1). A message that fails is retried in place until it succeeds, so a database outage pauses consumption rather than losing or reordering events.
+- `analytics-service.ticket-events.dlq`: messages that can never be recorded (not JSON, unknown routing key, rejected by the database as bad data). The broker's `x-death` header says where each came from; the reason is in the service log.
+
+**Upgrading a broker that already has the queue:** RabbitMQ refuses to redeclare a queue with new arguments, and the dead-letter settings were added later. Delete the old queue once (management UI, or `rabbitmqadmin delete queue name=analytics-service.ticket-events`) and restart the service. Messages in it are lost.
+
 ## Deployment
 
 When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
