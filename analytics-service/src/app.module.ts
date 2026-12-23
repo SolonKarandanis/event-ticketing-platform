@@ -6,6 +6,7 @@ import { TicketSalesService } from './ticket-sales/ticket-sales.service';
 import { EventAnalyticsController } from './ticket-sales/event-analytics.controller';
 import { OrganizerAnalyticsController } from './ticket-sales/organizer-analytics.controller';
 import { RabbitMqConsumerService } from './rabbitmq/rabbitmq-consumer.service';
+import { TicketEventMessageHandler } from './rabbitmq/ticket-event-message-handler';
 import { KeycloakJwtStrategy } from './auth/keycloak-jwt.strategy';
 import { HealthController } from './health/health.controller';
 import { MetricsModule } from './metrics/metrics.module';
@@ -20,6 +21,7 @@ import { MetricsModule } from './metrics/metrics.module';
   providers: [
     drizzleProvider,
     TicketSalesService,
+    TicketEventMessageHandler,
     RabbitMqConsumerService,
     KeycloakJwtStrategy,
   ],

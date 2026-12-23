@@ -1,106 +1,155 @@
-import { ConfirmChannel, ConsumeMessage } from 'amqplib';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import postgres from 'postgres';
+import { drizzle, PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import { migrate } from 'drizzle-orm/postgres-js/migrator';
+import { eq } from 'drizzle-orm';
+import * as amqplib from 'amqplib';
+import {
+  PostgreSqlContainer,
+  StartedPostgreSqlContainer,
+} from '@testcontainers/postgresql';
+import {
+  RabbitMQContainer,
+  StartedRabbitMQContainer,
+} from '@testcontainers/rabbitmq';
 import { RabbitMqConsumerService } from './rabbitmq-consumer.service';
+import { TicketEventMessageHandler } from './ticket-event-message-handler';
 import { TicketSalesService } from '../ticket-sales/ticket-sales.service';
+import { TicketPurchasedEvent } from '../ticket-sales/ticket-purchased.event';
+import * as schema from '../db/schema';
+import { ticketSales } from '../db/schema';
 
-// onModuleInit's own amqp-connection-manager wiring (connect/assertExchange/
-// assertQueue/bindQueue) is thin, declarative broker setup with no branching logic of
-// its own -- exercised live once real messages flow, per the project's existing
-// "loose ends" notes, not unit-tested here. What's actually worth a test is
-// handleMessage's routing/ack/nack logic, which is real, private business logic --
-// reached via bracket access since it has no public seam of its own.
+// The consumer against a real broker and database: what matters here is the broker-side
+// setup the handler's unit tests cannot see -- one message at a time (prefetch 1), and bad
+// messages actually landing in the dead-letter queue.
 describe('RabbitMqConsumerService', () => {
-  let ticketSalesService: jest.Mocked<
-    Pick<TicketSalesService, 'recordSale' | 'recordCancellation'>
-  >;
-  let service: RabbitMqConsumerService;
-  let channel: jest.Mocked<Pick<ConfirmChannel, 'ack' | 'nack'>>;
+  jest.setTimeout(120_000);
 
-  function messageFor(routingKey: string, payload: unknown): ConsumeMessage {
-    return {
-      content: Buffer.from(JSON.stringify(payload)),
-      fields: { routingKey },
-    } as unknown as ConsumeMessage;
+  const EXCHANGE = 'ticket-platform.events';
+  const DLQ = 'analytics-service.ticket-events.dlq';
+
+  let pg: StartedPostgreSqlContainer;
+  let rabbit: StartedRabbitMQContainer;
+  let sql: postgres.Sql;
+  let db: PostgresJsDatabase<typeof schema>;
+  let consumer: RabbitMqConsumerService;
+  let publisher: amqplib.ChannelModel;
+  let channel: amqplib.Channel;
+
+  // Sales are recorded slowly, so a consumer taking more than one message at a time would
+  // run a ticket's cancel before its purchase has been written.
+  class SlowTicketSalesService extends TicketSalesService {
+    async recordSale(event: TicketPurchasedEvent): Promise<void> {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await super.recordSale(event);
+    }
   }
 
-  function handle(message: ConsumeMessage | null) {
-    return (
-      service as unknown as {
-        handleMessage: (
-          channel: ConfirmChannel,
-          message: ConsumeMessage | null,
-        ) => Promise<void>;
-      }
-    ).handleMessage(channel as unknown as ConfirmChannel, message);
-  }
+  beforeAll(async () => {
+    [pg, rabbit] = await Promise.all([
+      new PostgreSqlContainer('postgres:14-alpine').start(),
+      new RabbitMQContainer('rabbitmq:4-management').start(),
+    ]);
+    sql = postgres(pg.getConnectionUri());
+    db = drizzle(sql, { schema });
+    await migrate(db, {
+      migrationsFolder: path.join(__dirname, '..', '..', 'drizzle'),
+    });
 
-  beforeEach(() => {
-    ticketSalesService = {
-      recordSale: jest.fn().mockResolvedValue(undefined),
-      recordCancellation: jest.fn().mockResolvedValue(undefined),
-    };
-    channel = { ack: jest.fn(), nack: jest.fn() };
-    service = new RabbitMqConsumerService(
-      ticketSalesService as unknown as TicketSalesService,
+    process.env.RABBITMQ_URL = rabbit.getAmqpUrl();
+    consumer = new RabbitMqConsumerService(
+      new TicketEventMessageHandler(new SlowTicketSalesService(db)),
     );
+    consumer.onModuleInit();
+    await consumer.ready();
+
+    publisher = await amqplib.connect(rabbit.getAmqpUrl());
+    channel = await publisher.createChannel();
   });
 
-  it('routes ticket.purchased to recordSale and acks on success', async () => {
-    const event = { ticketId: 'ticket-1' };
-    const message = messageFor('ticket.purchased', event);
-
-    await handle(message);
-
-    expect(ticketSalesService.recordSale).toHaveBeenCalledWith(event);
-    expect(ticketSalesService.recordCancellation).not.toHaveBeenCalled();
-    expect(channel.ack).toHaveBeenCalledWith(message);
-    expect(channel.nack).not.toHaveBeenCalled();
+  afterAll(async () => {
+    await publisher?.close();
+    await consumer?.onModuleDestroy();
+    await sql?.end();
+    await Promise.all([pg?.stop(), rabbit?.stop()]);
   });
 
-  it('routes ticket.cancelled to recordCancellation and acks on success', async () => {
-    const event = {
-      ticketId: 'ticket-1',
-      cancelledAt: '2026-02-01T00:00:00.000Z',
-    };
-    const message = messageFor('ticket.cancelled', event);
+  function publish(routingKey: string, body: unknown) {
+    channel.publish(
+      EXCHANGE,
+      routingKey,
+      Buffer.from(typeof body === 'string' ? body : JSON.stringify(body)),
+      { contentType: 'application/json', persistent: true },
+    );
+  }
 
-    await handle(message);
+  async function eventually<T>(
+    probe: () => Promise<T | undefined>,
+    timeoutMs = 15_000,
+  ): Promise<T> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const value = await probe();
+      if (value !== undefined) {
+        return value;
+      }
+      if (Date.now() > deadline) {
+        throw new Error('condition not met in time');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
 
-    expect(ticketSalesService.recordCancellation).toHaveBeenCalledWith(event);
-    expect(ticketSalesService.recordSale).not.toHaveBeenCalled();
-    expect(channel.ack).toHaveBeenCalledWith(message);
+  it("records a ticket's purchase before its cancel, ending with the sale cancelled", async () => {
+    const ticketId = randomUUID();
+    publish('ticket.purchased', {
+      ticketId,
+      ticketTypeId: randomUUID(),
+      eventId: randomUUID(),
+      organizerId: randomUUID(),
+      purchaserId: randomUUID(),
+      orderId: null,
+      price: 2500,
+      currency: 'usd',
+      purchasedAt: '2026-12-01T10:15:30',
+    });
+    publish('ticket.cancelled', {
+      ticketId,
+      ticketTypeId: randomUUID(),
+      eventId: randomUUID(),
+      organizerId: randomUUID(),
+      purchaserId: randomUUID(),
+      orderId: null,
+      cancelledAt: '2026-12-02T09:00:00',
+      cancelReason: 'ATTENDEE_REQUEST',
+    });
+
+    const sale = await eventually(async () => {
+      const [row] = await db
+        .select()
+        .from(ticketSales)
+        .where(eq(ticketSales.ticketId, ticketId));
+      return row?.cancelledAt ? row : undefined;
+    });
+    expect(sale.cancelledAt).not.toBeNull();
   });
 
-  it('nacks without requeue when the payload is not valid JSON', async () => {
-    const message = {
-      content: Buffer.from('not json'),
-      fields: { routingKey: 'ticket.purchased' },
-    } as unknown as ConsumeMessage;
+  it('moves a message that is not JSON to the dead-letter queue', async () => {
+    publish('ticket.purchased', 'not json');
 
-    await handle(message);
-
-    expect(ticketSalesService.recordSale).not.toHaveBeenCalled();
-    expect(channel.ack).not.toHaveBeenCalled();
-    expect(channel.nack).toHaveBeenCalledWith(message, false, false);
-  });
-
-  it('nacks without requeue when the service call itself fails', async () => {
-    ticketSalesService.recordSale.mockRejectedValueOnce(new Error('db down'));
-    const message = messageFor('ticket.purchased', { ticketId: 'ticket-1' });
-
-    await handle(message);
-
-    expect(channel.ack).not.toHaveBeenCalled();
-    // false, false = no requeue -- a message that fails once shouldn't loop forever
-    // through consume-fail-requeue (see the service's own comment on this).
-    expect(channel.nack).toHaveBeenCalledWith(message, false, false);
-  });
-
-  it('does nothing for a null message', async () => {
-    await handle(null);
-
-    expect(ticketSalesService.recordSale).not.toHaveBeenCalled();
-    expect(ticketSalesService.recordCancellation).not.toHaveBeenCalled();
-    expect(channel.ack).not.toHaveBeenCalled();
-    expect(channel.nack).not.toHaveBeenCalled();
+    const dead = await eventually(async () => {
+      const message = await channel.get(DLQ, { noAck: true });
+      return message === false ? undefined : message;
+    });
+    expect(dead.content.toString()).toBe('not json');
+    const [death] = dead.properties.headers?.['x-death'] as Array<{
+      queue: string;
+      reason: string;
+      'routing-keys': string[];
+    }>;
+    expect(death.queue).toBe('analytics-service.ticket-events');
+    expect(death.reason).toBe('rejected');
+    expect(death['routing-keys']).toEqual(['ticket.purchased']);
   });
 });
