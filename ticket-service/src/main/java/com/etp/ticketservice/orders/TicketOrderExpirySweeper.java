@@ -8,8 +8,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
-// No interface -- infrastructure glue nothing else needs to mock/replace, same
-// precedent as RabbitMqTicketEventListener. Triggered by Quartz's TicketOrderExpiryJob
+// No interface -- infrastructure glue nothing else needs to mock/replace. Triggered by Quartz's
+// TicketOrderExpiryJob
 // (see com.etp.ticketservice.config.QuartzConfiguration) rather than @Scheduled directly,
 // so this class stays a plain constructor-injected Spring bean with its existing tests
 // unaffected by Quartz's own instantiation/DI requirements for Job classes.

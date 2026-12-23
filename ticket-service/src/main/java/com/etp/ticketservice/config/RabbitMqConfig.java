@@ -28,6 +28,8 @@ public class RabbitMqConfig {
             ConnectionFactory connectionFactory, MessageConverter jsonMessageConverter) {
         RabbitTemplate rabbitTemplate = new RabbitTemplate(connectionFactory);
         rabbitTemplate.setMessageConverter(jsonMessageConverter);
+        // Unroutable messages come back to the publisher instead of vanishing silently.
+        rabbitTemplate.setMandatory(true);
         return rabbitTemplate;
     }
 }
