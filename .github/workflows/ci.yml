@@ -1,0 +1,109 @@
+name: CI
+
+# Pre-merge quality gate for every pull request (Renovate's included), and again on
+# pushes to master. No deploy here: staging is deployed by hand from Jenkins (Jenkinsfile).
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Path filter shared by the jobs below, so a change to one service only runs that service.
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      ticket-service: ${{ steps.filter.outputs.ticket-service }}
+      analytics-service: ${{ steps.filter.outputs.analytics-service }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            ticket-service:
+              - 'ticket-service/**'
+              - '.github/workflows/ci.yml'
+            analytics-service:
+              - 'analytics-service/**'
+              - '.github/workflows/ci.yml'
+            frontend:
+              - 'frontend/**'
+              - '.github/workflows/ci.yml'
+
+  # Spring Boot + Gradle. Testcontainers starts the test database itself;
+  # GitHub's ubuntu runners have Docker, so nothing else is needed.
+  ticket-service:
+    needs: changes
+    if: needs.changes.outputs.ticket-service == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ticket-service
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'   # must match the toolchain in ticket-service/build.gradle(.kts)
+          cache: gradle
+      - run: chmod +x gradlew
+      - run: ./gradlew --no-daemon spotlessCheck test
+
+  analytics-service:
+    needs: changes
+    if: needs.changes.outputs.analytics-service == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: analytics-service
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22     # same major as docker-agent
+          cache: npm
+          cache-dependency-path: analytics-service/package-lock.json
+      - run: npm ci
+      - run: npx eslint "{src,test}/**/*.ts"
+      - run: npx prettier --check --no-error-on-unmatched-pattern "src/**/*.ts" "test/**/*.ts"
+      - run: npx jest --ci
+      - run: npm run test:e2e -- --ci --passWithNoTests
+      - run: npm run build
+
+  frontend:
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22     # same major as docker-agent
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run check
+      - run: npx vitest run
+
+  # The single required status check for master's branch protection. The jobs above are
+  # path-filtered and show as skipped when their service didn't change; skipped counts as
+  # passing here, failed or cancelled doesn't.
+  ci-ok:
+    needs: [changes, ticket-service, analytics-service, frontend]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if any required job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+      - run: echo "All required jobs passed or were skipped."
