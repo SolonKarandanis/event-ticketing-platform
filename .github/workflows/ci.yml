@@ -1,11 +1,14 @@
 name: CI
 
 # Pre-merge quality gate for every pull request (Renovate's included), and again on
-# pushes to master. No deploy here: staging is deployed by hand from Jenkins (Jenkinsfile).
+# pushes to master. Replaces the old per-service workflows (ticket-service-ci.yml,
+# analytics-service-ci.yml, frontend-ci.yml). No deploy and no migrations here: staging
+# is deployed by hand from Jenkins (Jenkinsfile), which also runs the migrations once.
 on:
   push:
     branches: [master]
   pull_request:
+    branches: [master]
 
 permissions:
   contents: read
@@ -36,8 +39,9 @@ jobs:
               - 'frontend/**'
               - '.github/workflows/ci.yml'
 
-  # Spring Boot + Gradle. Testcontainers starts the test database itself;
-  # GitHub's ubuntu runners have Docker, so nothing else is needed.
+  # Spring Boot + Gradle. `build` runs compile, Spotless (part of `check`) and the tests.
+  # The @DataJpaTest slices pull postgis/postgis via Testcontainers; GitHub's ubuntu
+  # runners have Docker running, so no extra service is needed.
   ticket-service:
     needs: changes
     if: needs.changes.outputs.ticket-service == 'true'
@@ -47,13 +51,15 @@ jobs:
         working-directory: ticket-service
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '25'   # must match the toolchain in ticket-service/build.gradle(.kts)
-          cache: gradle
-      - run: chmod +x gradlew
-      - run: ./gradlew --no-daemon spotlessCheck test
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Build and test
+        run: ./gradlew build --no-daemon
 
   analytics-service:
     needs: changes
@@ -64,17 +70,26 @@ jobs:
         working-directory: analytics-service
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
         with:
-          node-version: 22     # same major as docker-agent
+          node-version: '24'
           cache: npm
           cache-dependency-path: analytics-service/package-lock.json
       - run: npm ci
-      - run: npx eslint "{src,test}/**/*.ts"
-      - run: npx prettier --check --no-error-on-unmatched-pattern "src/**/*.ts" "test/**/*.ts"
-      - run: npx jest --ci
-      - run: npm run test:e2e -- --ci --passWithNoTests
-      - run: npm run build
+      # npm run lint bakes in --fix (Nest's scaffold default): fine locally, but in CI it
+      # would fix the throwaway checkout and exit 0, defeating the check. Call eslint directly.
+      - name: Lint
+        run: npx eslint "{src,apps,libs,test}/**/*.ts"
+      - name: Formatting
+        run: npx prettier --check --no-error-on-unmatched-pattern "src/**/*.ts" "test/**/*.ts"
+      - name: Build
+        run: npm run build
+      # TicketSalesService's spec pulls a real Postgres via Testcontainers (Docker is available).
+      - name: Unit tests
+        run: npm test -- --ci
+      - name: e2e tests
+        run: npm run test:e2e -- --ci --passWithNoTests
 
   frontend:
     needs: changes
@@ -85,15 +100,26 @@ jobs:
         working-directory: frontend
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
         with:
-          node-version: 22     # same major as docker-agent
+          node-version: '24'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
-      - run: npm run lint
-      - run: npm run check
-      - run: npx vitest run
+      # .env.local is git-ignored (see .env.example). These are plain dev URLs, not secrets.
+      - name: Set up env
+        run: cp .env.example .env.local
+      - name: Lint
+        run: npm run lint
+      - name: Check
+        run: npm run check
+      - name: Type check
+        run: npx tsc --noEmit
+      - name: Test
+        run: npm test
+      - name: Build
+        run: npm run build
 
   # The single required status check for master's branch protection. The jobs above are
   # path-filtered and show as skipped when their service didn't change; skipped counts as
